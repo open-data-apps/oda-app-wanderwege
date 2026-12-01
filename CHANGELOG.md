@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.16 - 2026-12-01
+- FIX: DZT-Umkreissuche setzt `con:limit 10000` und prüft vorab `con:totalHits`, um Kreise ab 10.000 Geo-Objekten räumlich in `envelope`-Teilflächen aufzuteilen (Muster `oda-veranstaltungskalender`). Ohne `con:limit` lieferte der Konnektor wechselnde Teilmengen (Böblingen 25 km: 122–141 statt 157 Wege); mit `con:limit 10000` und Teilflächen lädt die Suche deterministisch alle Wege bis 500 nach Startpunkt-Entfernung (gemessen 01.12.2026: 25 km ~1,9 s, 50 km 12,3 s, 100 km 42,7 s).
+- DOCS: Methodik, Paketbeschreibung und Limit-Hinweis auf das stabile Verhalten ohne „wechselnde Treffer“ aktualisiert.
+
 ## 1.7.15 - 2026-11-03
 - DOCS: Lizenztexte der mitgelieferten Bibliotheken ergänzt: `app/vendor/THIRD-PARTY-NOTICES.md` nennt Version, Herkunft und Lizenz je Bibliothek, liegt im Lieferpaket (`make zip`) und ist im README-Abschnitt „Lizenz“ verlinkt. Keine Änderung an App-Code oder Konfiguration.
 

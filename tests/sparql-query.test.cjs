@@ -22,6 +22,7 @@ test("Wegsuche aggregiert je Weg, sortiert per COALESCE nach Startpunkt, LIMIT 5
   assert.match(q, /\(SAMPLE\(\?sLat\) AS \?startLat\)/);
   assert.match(q, /\(SAMPLE\(\?sLon\) AS \?startLon\)/);
   assert.match(q, /\(GROUP_CONCAT\(DISTINCT STR\(\?typeVal\); separator=" "\) AS \?types\)/);
+  assert.match(q, /con:limit 10000 ;\s*con:entities \?geoent \./);
   assert.match(q, /\nGROUP BY \?id\nORDER BY ASC\(COALESCE\(\(xsd:double\(\?startLat\) - 47\.999\) \* \(xsd:double\(\?startLat\) - 47\.999\) \+ \(xsd:double\(\?startLon\) - 7\.8421\) \* \(xsd:double\(\?startLon\) - 7\.8421\) \* 0\.4478, 1e9\)\)\nLIMIT 500$/);
   assert.doesNotMatch(q, /BOUND\(/);
   assert.equal(vm.runInContext("typeof TRAIL_SEARCH_LIMIT === \"undefined\" ? undefined : TRAIL_SEARCH_LIMIT", c), 500);
@@ -76,20 +77,72 @@ test("runSearch fragt die Instanz-Kategorie ab und meldet die Grenze erst bei 50
   const queries = [];
   const row = (i) => ({ id: { value: "https://ex.test/t" + i }, names: { value: "de\u241FWeg " + i }, types: { value: "https://odta.io/voc/HikingTrail" } });
   let n = 0;
-  c.fetchSparql = async (q) => { queries.push(q); return { results: { bindings: Array.from({ length: n }, (_, i) => row(i)) } }; };
+  c.fetchSparql = async (q) => {
+    queries.push(q);
+    if (q.includes("con:totalHits")) return { results: { bindings: [{ wwGeoTotal: { value: "120" } }] } };
+    return { results: { bindings: Array.from({ length: n }, (_, i) => row(i)) } };
+  };
   for (const f of ["showStatus", "computeAvailableFacets", "renderFilterOptions", "applyFilters"]) c[f] = () => {};
   const state = { disposed: false, radiusKm: 25, lockedGroup: "rad", lang: "de", config: {} };
   n = 499;
   await c.runSearch(state, [48, 9], "X");
   assert.equal(state.allTrails.length, 499);
   assert.equal(state.hitLimit, false);
-  assert.match(queries[0], /FILTER\(EXISTS \{ \?geoent a \?gt \. FILTER\(\?gt IN \(odta:BikeTourTrail/);
+  assert.match(queries[1], /FILTER\(EXISTS \{ \?geoent a \?gt \. FILTER\(\?gt IN \(odta:BikeTourTrail/);
   n = 500;
   await c.runSearch(state, [48, 9], "X");
   assert.equal(state.hitLimit, true);
 });
 
-test("Hinweis bei erreichtem Limit: nächstgelegene, wechselnde Kandidaten, Umkreis legt die Instanz fest", () => {
+test("planTrailGeoQueries teilt ab 10.000 Geo-Objekten in Teilflächen und rundet Teilabfragen sauber", async () => {
+  const hits = [14000, 9000, 12000, 4000, 3000];
+  let idx = 0;
+  c.fetchSparql = async () => ({ results: { bindings: [{ wwGeoTotal: { value: String(hits[idx++]) } }] } });
+  const gqs = await c.planTrailGeoQueries(48.68, 9.01, 50, {}, undefined);
+  assert.equal(gqs.length, 3);
+  assert.ok(gqs.every((s) => JSON.parse(s).query.bool.filter[1].geo_shape.geometry.shape.type === "envelope"));
+
+  c.fetchSparql = async () => ({ results: { bindings: [{ wwGeoTotal: { value: "0" } }] } });
+  assert.deepEqual(Array.from(await c.planTrailGeoQueries(48.68, 9.01, 50, {}, undefined)), []);
+
+  c.fetchSparql = async () => ({ results: { bindings: [{ wwGeoTotal: { value: "15000" } }] } });
+  await assert.rejects(c.planTrailGeoQueries(48.68, 9.01, 50, {}, undefined), /kleineren Umkreis/);
+});
+
+test("runSearch dedupliziert über Teilflächen, sortiert global nach Startpunkt und kappt bei 500", async () => {
+  const hits = [12000, 5000, 5000];
+  let hitIdx = 0;
+  let dataIdx = 0;
+  const makeRow = (id, lat, lon) => ({
+    id: { value: id },
+    names: { value: "de\u241F" + id },
+    types: { value: "https://odta.io/voc/HikingTrail" },
+    ...(lat != null ? { startLat: { value: String(lat) }, startLon: { value: String(lon) } } : {}),
+  });
+  c.fetchSparql = async (q) => {
+    if (q.includes("con:totalHits")) return { results: { bindings: [{ wwGeoTotal: { value: String(hits[hitIdx++]) } }] } };
+    dataIdx += 1;
+    return {
+      results: {
+        bindings: dataIdx === 1
+          ? [makeRow("https://ex.test/far", 48.9, 9.0), makeRow("https://ex.test/shared", 48.2, 9.0), makeRow("https://ex.test/nogeo")]
+          : [makeRow("https://ex.test/shared", 48.2, 9.0), makeRow("https://ex.test/near", 48.01, 9.0)],
+      },
+    };
+  };
+  for (const f of ["showStatus", "computeAvailableFacets", "renderFilterOptions", "applyFilters"]) c[f] = () => {};
+  const state = { disposed: false, radiusKm: 50, lockedGroup: "wandern", lang: "de", config: {} };
+  await c.runSearch(state, [48, 9], "X");
+  assert.deepEqual(Array.from(state.allTrails, (t) => t.id), [
+    "https://ex.test/near",
+    "https://ex.test/shared",
+    "https://ex.test/far",
+    "https://ex.test/nogeo",
+  ]);
+  assert.equal(state.hitLimit, false);
+});
+
+test("Hinweis bei erreichtem Limit nennt Startpunkt-Sortierung, Umkreis-Instanzvorgabe und 500er-Grenze", () => {
   const els = {};
   const el = (id) => (els[id] = els[id] || { innerHTML: "", querySelectorAll: () => [], querySelector: () => null, addEventListener: () => {} });
   const trail = { id: "t1", name: "Weg 1", group: "wandern", lengthKm: 5, difficulty: "Mittel" };
@@ -97,8 +150,8 @@ test("Hinweis bei erreichtem Limit: nächstgelegene, wechselnde Kandidaten, Umkr
     page: 0, pageSize: 10, hitLimit: true };
   c.renderList(state);
   const html = els["#ww-list-u"].innerHTML;
-  assert.match(html, /die nächstgelegenen unter den Treffern, die die DZT-Umkreissuche liefert/);
-  assert.match(html, /können zwischen Abrufen wechseln/);
+  assert.match(html, /nächstgelegenen Startpunkt im Umkreis/);
+  assert.doesNotMatch(html, /zwischen Abrufen wechseln/);
   assert.doesNotMatch(html, /Kleineren Umkreis wählen/);
   assert.match(html, /Umkreis legt die Instanz fest/);
   assert.match(html, /höchstens 500 Wege/);

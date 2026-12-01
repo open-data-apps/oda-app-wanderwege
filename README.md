@@ -84,14 +84,16 @@ und die verbleibenden Filter (Schwierigkeit, Länge, Rundweg).
 Die App lädt keine Datei, sondern fragt bei jeder Suche live die
 [DZT-Knowledge-Graph-API](https://changelog-dzt-kg.readme.io/) ab:
 
-1. **Suche** (`apiurls.wanderwege`, SPARQL-Endpunkt): Ein Geo-Umkreis-Query gegen die Trail-Domain-Specification
+1. **Suche** (`apiurls.wanderwege`, SPARQL-Endpunkt): Eine Geo-Umkreisabfrage (`con:limit 10000`, bei mehr als 10.000 Geo-Objekten vorab über `con:totalHits` in `envelope`-Teilflächen zerlegt) gegen die Trail-Domain-Specification
    (`https://semantify.it/ds/hSsrCTQowvYH`) liefert je Treffer Name, Länge, Schwierigkeit, Dauer,
    Rundweg-Kennzeichen, Art (`@type`) und einen Referenzpunkt (Startkoordinate) für die
-   Kartenmarker – in einem Request statt einem Request je Treffer. Die Abfrage fasst je Weg eine
+   Kartenmarker – je Teilfläche in einem Request. Die Abfrage fasst je Weg eine
    Zeile zusammen (`GROUP BY`), filtert bereits auf die konfigurierte Kategorie, ist nach Entfernung
-   des Startpunkts sortiert und auf 500 Wege begrenzt (`LIMIT 500`): geladen werden die
-   nächstgelegenen unter den Treffern, die die DZT-Umkreissuche liefert (Wege ohne oder mit nicht
-   numerischem Startpunkt zuletzt); diese Treffer können zwischen Abrufen wechseln.
+   des Startpunkts sortiert und auf 500 Wege begrenzt (`LIMIT 500`, nach Teilflächenabruf global
+   dedupliziert und nach Startpunkt-Entfernung auf höchstens 500 Wege gekürzt; Wege ohne oder mit
+   nicht numerischem Startpunkt zuletzt). Gemessen am 01.12.2026 für Böblingen (`Fußwanderweg`):
+   25 km stabil 157 Wege (~1,9 s), 50 km 866 Wege in 3 Teilflächen (12,3 s), 100 km 2.876 Wege in
+   10 Teilflächen (42,7 s).
 2. **Detail** (abgeleitet von `apiurls.wanderwege`, `…/api/ts/v2/kg/things/{id}`): Beim Aufklappen eines Wegs
    wird der vollständige Datensatz nachgeladen (Beschreibung, Bilder, Streckengeometrie,
    Höhenmeter, Lizenz). Ergebnisse werden pro Sitzung gecacht.

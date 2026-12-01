@@ -418,10 +418,21 @@ async function runSearch(state, center, label) {
 
   showStatus(state, `Wege im Umkreis von ${state.radiusKm} km um „${state.centerLabel}" werden geladen …`, "loading");
 
-  let json;
+  const collected = new Map();
   try {
-    const query = buildTrailSearchSparql(center[0], center[1], state.radiusKm, state.lockedGroup);
-    json = await fetchSparql(query, state.config, controller.signal);
+    const geoQueries = await planTrailGeoQueries(center[0], center[1], state.radiusKm, state.config, controller.signal);
+    if (controller.signal.aborted || state.disposed) return false;
+    for (let i = 0; i < geoQueries.length; i++) {
+      if (geoQueries.length > 1) {
+        showStatus(state, `Wege im Umkreis von ${state.radiusKm} km um „${state.centerLabel}" werden geladen (${i + 1}/${geoQueries.length}) …`, "loading");
+      }
+      const query = buildTrailSearchSparql(center[0], center[1], state.radiusKm, state.lockedGroup, geoQueries[i]);
+      const json = await fetchSparql(query, state.config, controller.signal);
+      if (controller.signal.aborted || state.disposed) return false;
+      for (const trail of parseSparqlTrailRows(json?.results?.bindings || [], state.lang)) {
+        if (!collected.has(trail.id)) collected.set(trail.id, trail);
+      }
+    }
   } catch (error) {
     if (controller.signal.aborted) return false;
     console.error("Wegsuche fehlgeschlagen:", error);
@@ -430,9 +441,17 @@ async function runSearch(state, center, label) {
   }
   if (controller.signal.aborted || state.disposed) return false;
 
-  const rows = json?.results?.bindings || [];
-  state.allTrails = parseSparqlTrailRows(rows, state.lang);
-  state.hitLimit = state.allTrails.length >= TRAIL_SEARCH_LIMIT;
+  const latNum = Number(center[0]);
+  const lonNum = Number(center[1]);
+  const breitenFaktor = Math.cos((latNum * Math.PI) / 180) ** 2;
+  const startAbstand = (t) => (t.startLat != null && t.startLon != null
+    ? (t.startLat - latNum) ** 2 + (t.startLon - lonNum) ** 2 * breitenFaktor
+    : Infinity);
+  const sorted = Array.from(collected.values()).sort((a, b) =>
+    (startAbstand(a) - startAbstand(b)) || a.id.localeCompare(b.id),
+  );
+  state.hitLimit = sorted.length >= TRAIL_SEARCH_LIMIT;
+  state.allTrails = sorted.slice(0, TRAIL_SEARCH_LIMIT);
 
   if (state.allTrails.length === 0) {
     showStatus(state, `Keine Wege im Umkreis von ${state.radiusKm} km um „${state.centerLabel}" gefunden.`, "info");
@@ -446,21 +465,103 @@ async function runSearch(state, center, label) {
   return true;
 }
 
-function buildTrailSearchSparql(lat, lon, radiusKm, group) {
+function buildTrailGeoQuery(lat, lon, radiusKm, box = null) {
   const latNum = Number(lat);
   const lonNum = Number(lon);
   const radius = `${Math.max(1, Math.round(Number(radiusKm) || DEFAULT_RADIUS_KM))}km`;
-  const geoShapeJson = JSON.stringify({
-    query: {
-      geo_shape: {
-        geometry: {
-          shape: { type: "circle", radius, coordinates: [lonNum, latNum] },
-          relation: "intersects",
-        },
+  const circle = {
+    geo_shape: {
+      geometry: {
+        shape: { type: "circle", radius, coordinates: [lonNum, latNum] },
+        relation: "intersects",
       },
     },
-  });
-  const geoShapeLiteral = JSON.stringify(geoShapeJson);
+  };
+  const query = box
+    ? {
+        bool: {
+          filter: [
+            circle,
+            {
+              geo_shape: {
+                geometry: {
+                  shape: {
+                    type: "envelope",
+                    coordinates: [
+                      [Number(box.west.toFixed(4)), Number(box.north.toFixed(4))],
+                      [Number(box.east.toFixed(4)), Number(box.south.toFixed(4))],
+                    ],
+                  },
+                  relation: "intersects",
+                },
+              },
+            },
+          ],
+        },
+      }
+    : circle;
+  return JSON.stringify({ query });
+}
+
+/* Der DZT-Connector liefert ohne con:limit wechselnde Teilmengen und kappt bei
+ * con:limit 10000 hart bei 10.000 Geo-Objekten. Ab 10.000 Treffern wird der Kreis
+ * deshalb vorab in Teilflächen aufgeteilt (Muster oda-veranstaltungskalender). */
+async function planTrailGeoQueries(lat, lon, radiusKm, configdata, signal) {
+  const latNum = Number(lat);
+  const lonNum = Number(lon);
+  const radius = Math.max(1, Math.round(Number(radiusKm) || DEFAULT_RADIUS_KM));
+  const winkel = radius / 6371;
+  const latDelta = (winkel * 180 / Math.PI) * 1.01;
+  const lonDelta = (Math.asin(Math.min(1, Math.sin(winkel) / Math.cos((latNum * Math.PI) / 180))) * 180 / Math.PI) * 1.01;
+  const umkreisBox = {
+    west: lonNum - lonDelta,
+    east: lonNum + lonDelta,
+    south: latNum - latDelta,
+    north: latNum + latDelta,
+  };
+
+  const teile = async (box, tiefe) => {
+    const geoQuery = buildTrailGeoQuery(latNum, lonNum, radius, box);
+    const query = `PREFIX inst: <http://www.ontotext.com/connectors/elasticsearch/instance#>
+PREFIX con: <http://www.ontotext.com/connectors/elasticsearch#>
+SELECT ?wwGeoTotal WHERE {
+  ?search a inst:dzt-geo-shapes ; con:query ${JSON.stringify(geoQuery)} ;
+    con:limit 1 ; con:totalHits ?wwGeoTotal .
+}`;
+    const json = await fetchSparql(query, configdata, signal);
+    const wert = json?.results?.bindings?.[0]?.wwGeoTotal;
+    const total = wert && String(wert.value).trim() !== "" ? Number(wert.value) : NaN;
+    if (!Number.isSafeInteger(total) || total < 0) {
+      throw new Error("Unerwartetes Antwortformat der DZT-Schnittstelle (Geo-Trefferzahl).");
+    }
+    if (total === 0) return [];
+    if (total < 10000) return [geoQuery];
+    if (tiefe >= 8) {
+      throw new Error("Die Geo-Abfrage kann diesen Umkreis nicht vollständig erfassen. Bitte einen kleineren Umkreis in der Instanz-Konfiguration wählen.");
+    }
+    const bounds = box || umkreisBox;
+    let a, b;
+    if (tiefe % 2 === 0) {
+      const mitte = (bounds.west + bounds.east) / 2;
+      a = { ...bounds, east: mitte };
+      b = { ...bounds, west: mitte };
+    } else {
+      const mitte = (bounds.south + bounds.north) / 2;
+      a = { ...bounds, north: mitte };
+      b = { ...bounds, south: mitte };
+    }
+    const erste = await teile(a, tiefe + 1);
+    const zweite = await teile(b, tiefe + 1);
+    return erste.concat(zweite);
+  };
+
+  return teile(null, 0);
+}
+
+function buildTrailSearchSparql(lat, lon, radiusKm, group, geoQuery) {
+  const latNum = Number(lat);
+  const lonNum = Number(lon);
+  const geoShapeLiteral = JSON.stringify(geoQuery || buildTrailGeoQuery(latNum, lonNum, radiusKm));
   // 1.7.9: Kategorie in der Abfrage, mit derselben Rangfolge wie classifyTypeGroup()
   // (Rad > Wandern > Sonstige), damit LIMIT nur Wege der Instanz-Kategorie zählt.
   const hatTyp = (typen) =>
@@ -472,8 +573,8 @@ function buildTrailSearchSparql(lat, lon, radiusKm, group) {
   }[group] || "";
   // 1.7.8: Nächstgelegene Startpunkte zuerst (Abstandsquadrat mit Breitenkorrektur).
   // 1.7.9: COALESCE(…, 1e9) setzt Wege ohne oder mit nicht numerischem Startpunkt ans Ende
-  // (ein Ausdrucksfehler sortiert in SPARQL sonst vor alle Zahlen). Die DZT-Umkreissuche
-  // liefert wechselnde Kandidatenmengen; „nächstgelegen“ gilt für die jeweils gelieferten Treffer.
+  // (ein Ausdrucksfehler sortiert in SPARQL sonst vor alle Zahlen).
+  // 1.7.16: con:limit 10000 und Teilflächen-Aufteilung verhindern die schwankende Teilauswahl des Konnektors.
   const breitenFaktor = (Math.cos((latNum * Math.PI) / 180) ** 2).toFixed(4);
 
   // 1.7.9: Je Weg aggregiert (GROUP BY ?id), damit LIMIT Wege zählt und kein Weg abgeschnitten wird.
@@ -498,6 +599,7 @@ WHERE {
   { SELECT DISTINCT ?geoent WHERE {
   ?search a inst:dzt-geo-shapes ;
     con:query ${geoShapeLiteral} ;
+    con:limit 10000 ;
     con:entities ?geoent .
   } }
   ?geoent ds:compliesWith <${TRAIL_DS}> ; schema:geo ?geo .
@@ -772,7 +874,7 @@ function renderList(state) {
   }
 
   const limitNotice = state.hitLimit
-    ? `<div class="alert alert-warning ww-limit-notice" role="alert">Sehr viele Treffer im gewählten Umkreis – die Liste ist möglicherweise unvollständig. Geladen werden höchstens ${TRAIL_SEARCH_LIMIT} Wege der eingestellten Kategorie, und zwar die nächstgelegenen unter den Treffern, die die DZT-Umkreissuche liefert (nach Startpunkt sortiert); diese Treffer können zwischen Abrufen wechseln. Den Umkreis legt die Instanz fest; ein kleinerer Umkreis lässt sich in der Instanz-Konfiguration einstellen.</div>`
+    ? `<div class="alert alert-warning ww-limit-notice" role="alert">Sehr viele Treffer im gewählten Umkreis – die Liste ist möglicherweise unvollständig. Geladen werden höchstens ${TRAIL_SEARCH_LIMIT} Wege der eingestellten Kategorie mit dem nächstgelegenen Startpunkt im Umkreis (ohne Startkoordinate zuletzt). Den Umkreis legt die Instanz fest; ein kleinerer Umkreis lässt sich in der Instanz-Konfiguration einstellen.</div>`
     : "";
 
   list.innerHTML =
